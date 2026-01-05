@@ -2,14 +2,16 @@ package libecs
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"time"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/session"
-	"github.com/aws/aws-sdk-go/service/cloudwatch"
-	"github.com/aws/aws-sdk-go/service/ecs"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
+	cwtypes "github.com/aws/aws-sdk-go-v2/service/cloudwatch/types"
+	"github.com/aws/aws-sdk-go-v2/service/ecs"
 )
 
 type ECSConfig struct {
@@ -18,9 +20,10 @@ type ECSConfig struct {
 }
 
 type ECS struct {
-	ecs        *ecs.ECS
-	cloudwatch *cloudwatch.CloudWatch
+	ecs        *ecs.Client
+	cloudwatch *cloudwatch.Client
 	config     ECSConfig
+	ctx        context.Context
 }
 
 type Task struct {
@@ -54,16 +57,18 @@ type ServiceMetrics struct {
 }
 
 func New(config ECSConfig) (*ECS, error) {
+	ctx := context.Background()
 	ret := &ECS{
 		config: config,
+		ctx:    ctx,
 	}
 
-	sess, err := session.NewSession(&aws.Config{Region: aws.String(config.Region)})
+	cfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(config.Region))
 	if err != nil {
 		return nil, err
 	}
-	ret.ecs = ecs.New(sess)
-	ret.cloudwatch = cloudwatch.New(sess)
+	ret.ecs = ecs.NewFromConfig(cfg)
+	ret.cloudwatch = cloudwatch.NewFromConfig(cfg)
 
 	return ret, nil
 }
@@ -77,25 +82,25 @@ func (e *ECS) region() string {
 }
 
 func (e *ECS) getInstanceMetrics(instance string) (InstanceMetrics, error) {
-	resp, err := e.ecs.DescribeContainerInstances(&ecs.DescribeContainerInstancesInput{
+	resp, err := e.ecs.DescribeContainerInstances(e.ctx, &ecs.DescribeContainerInstancesInput{
 		Cluster:            aws.String(e.cluster()),
-		ContainerInstances: []*string{aws.String(instance)},
+		ContainerInstances: []string{instance},
 	})
 	if err != nil {
 		return InstanceMetrics{}, err
 	}
 	id := resp.ContainerInstances[0].Ec2InstanceId
-	dim := cloudwatch.Dimension{
+	dim := cwtypes.Dimension{
 		Name:  aws.String("InstanceId"),
 		Value: id,
 	}
-	period := int64(60)
+	period := int32(60)
 	start := time.Now().Add(-2 * time.Minute)
 	end := time.Now()
-	cpuResp, err := e.cloudwatch.GetMetricStatistics(&cloudwatch.GetMetricStatisticsInput{
-		Dimensions: []*cloudwatch.Dimension{&dim},
+	cpuResp, err := e.cloudwatch.GetMetricStatistics(e.ctx, &cloudwatch.GetMetricStatisticsInput{
+		Dimensions: []cwtypes.Dimension{dim},
 		MetricName: aws.String("CPUUtilization"),
-		Statistics: []*string{aws.String("Average")},
+		Statistics: []cwtypes.Statistic{cwtypes.StatisticAverage},
 		Period:     &period,
 		StartTime:  &start,
 		EndTime:    &end,
@@ -113,12 +118,12 @@ func (e *ECS) getInstanceMetrics(instance string) (InstanceMetrics, error) {
 	}
 	return InstanceMetrics{
 		CPU: cpu,
-		ID:  aws.StringValue(id),
+		ID:  aws.ToString(id),
 	}, nil
 }
 
 func (e *ECS) ListTasks(serviceName string) ([]Task, error) {
-	resp, err := e.ecs.ListTasks(&ecs.ListTasksInput{
+	resp, err := e.ecs.ListTasks(e.ctx, &ecs.ListTasksInput{
 		Cluster:     aws.String(e.cluster()),
 		ServiceName: aws.String(serviceName),
 	})
@@ -129,7 +134,7 @@ func (e *ECS) ListTasks(serviceName string) ([]Task, error) {
 		return nil, nil
 	}
 
-	respt, err := e.ecs.DescribeTasks(&ecs.DescribeTasksInput{
+	respt, err := e.ecs.DescribeTasks(e.ctx, &ecs.DescribeTasksInput{
 		Cluster: aws.String(e.cluster()),
 		Tasks:   resp.TaskArns,
 	})
@@ -140,19 +145,19 @@ func (e *ECS) ListTasks(serviceName string) ([]Task, error) {
 	var res []Task
 	for _, t := range respt.Tasks {
 		var im *InstanceMetrics
-		if len(aws.StringValue(t.ContainerInstanceArn)) > 0 {
+		if len(aws.ToString(t.ContainerInstanceArn)) > 0 {
 			im = new(InstanceMetrics)
-			if *im, err = e.getInstanceMetrics(aws.StringValue(t.ContainerInstanceArn)); err != nil {
+			if *im, err = e.getInstanceMetrics(aws.ToString(t.ContainerInstanceArn)); err != nil {
 				return res, err
 			}
 		}
 		res = append(res, Task{
-			Arn:             aws.StringValue(t.TaskArn),
-			InstanceArn:     aws.StringValue(t.ContainerInstanceArn),
-			Status:          aws.StringValue(t.LastStatus),
-			DesiredStatus:   aws.StringValue(t.DesiredStatus),
-			TaskDefinition:  aws.StringValue(t.TaskDefinitionArn),
-			CreatedAt:       aws.TimeValue(t.CreatedAt).Local(),
+			Arn:             aws.ToString(t.TaskArn),
+			InstanceArn:     aws.ToString(t.ContainerInstanceArn),
+			Status:          aws.ToString(t.LastStatus),
+			DesiredStatus:   aws.ToString(t.DesiredStatus),
+			TaskDefinition:  aws.ToString(t.TaskDefinitionArn),
+			CreatedAt:       aws.ToTime(t.CreatedAt).Local(),
 			InstanceMetrics: im,
 		})
 	}
@@ -161,23 +166,23 @@ func (e *ECS) ListTasks(serviceName string) ([]Task, error) {
 }
 
 func (e *ECS) getServiceMetrics(svcname string) (ServiceMetrics, error) {
-	dims := []*cloudwatch.Dimension{
-		&cloudwatch.Dimension{
+	dims := []cwtypes.Dimension{
+		{
 			Name:  aws.String("ClusterName"),
 			Value: aws.String(e.cluster()),
 		},
-		&cloudwatch.Dimension{
+		{
 			Name:  aws.String("ServiceName"),
 			Value: aws.String(svcname),
 		},
 	}
-	period := int64(60)
+	period := int32(60)
 	start := time.Now().Add(-2 * time.Minute)
 	end := time.Now()
-	cpuResp, err := e.cloudwatch.GetMetricStatistics(&cloudwatch.GetMetricStatisticsInput{
+	cpuResp, err := e.cloudwatch.GetMetricStatistics(e.ctx, &cloudwatch.GetMetricStatisticsInput{
 		Dimensions: dims,
 		MetricName: aws.String("CPUUtilization"),
-		Statistics: []*string{aws.String("Average")},
+		Statistics: []cwtypes.Statistic{cwtypes.StatisticAverage},
 		Period:     &period,
 		StartTime:  &start,
 		EndTime:    &end,
@@ -187,10 +192,10 @@ func (e *ECS) getServiceMetrics(svcname string) (ServiceMetrics, error) {
 		return ServiceMetrics{}, err
 	}
 
-	memResp, err := e.cloudwatch.GetMetricStatistics(&cloudwatch.GetMetricStatisticsInput{
+	memResp, err := e.cloudwatch.GetMetricStatistics(e.ctx, &cloudwatch.GetMetricStatisticsInput{
 		Dimensions: dims,
 		MetricName: aws.String("MemoryUtilization"),
-		Statistics: []*string{aws.String("Average")},
+		Statistics: []cwtypes.Statistic{cwtypes.StatisticAverage},
 		Period:     &period,
 		StartTime:  &start,
 		EndTime:    &end,
@@ -268,7 +273,7 @@ func (e *ECS) getServiceMetricGraph(svcname, metric string, duration time.Durati
 			]
 		}
 	`, svcname, metric, metric, e.cluster(), svcname)
-	res, err := e.cloudwatch.GetMetricWidgetImage(&cloudwatch.GetMetricWidgetImageInput{
+	res, err := e.cloudwatch.GetMetricWidgetImage(e.ctx, &cloudwatch.GetMetricWidgetImageInput{
 		MetricWidget: aws.String(metrics),
 		OutputFormat: aws.String("png"),
 	})
@@ -291,9 +296,9 @@ func (e *ECS) ListServices() ([]Service, error) {
 	// Fetch all service ARNS
 	params := &ecs.ListServicesInput{
 		Cluster:    aws.String(e.cluster()),
-		MaxResults: aws.Int64(100),
+		MaxResults: aws.Int32(100),
 	}
-	resp, err := e.ecs.ListServices(params)
+	resp, err := e.ecs.ListServices(e.ctx, params)
 	if err != nil {
 		return nil, err
 	}
@@ -301,7 +306,7 @@ func (e *ECS) ListServices() ([]Service, error) {
 	var res []Service
 	batchSize := 10
 	for batchIndex := 0; batchIndex < len(resp.ServiceArns); batchIndex += batchSize {
-		var arns []*string
+		var arns []string
 		lim := batchIndex + batchSize
 		if lim >= len(resp.ServiceArns) {
 			lim = len(resp.ServiceArns)
@@ -311,7 +316,7 @@ func (e *ECS) ListServices() ([]Service, error) {
 		}
 
 		// Fetch service descriptions
-		sresp, err := e.ecs.DescribeServices(&ecs.DescribeServicesInput{
+		sresp, err := e.ecs.DescribeServices(e.ctx, &ecs.DescribeServicesInput{
 			Services: arns,
 			Cluster:  aws.String(e.cluster()),
 		})
@@ -320,19 +325,19 @@ func (e *ECS) ListServices() ([]Service, error) {
 		}
 
 		for _, svc := range sresp.Services {
-			metrics, err := e.getServiceMetrics(aws.StringValue(svc.ServiceName))
+			metrics, err := e.getServiceMetrics(aws.ToString(svc.ServiceName))
 			if err != nil {
 				return nil, err
 			}
 			s := Service{
-				Name:           aws.StringValue(svc.ServiceName),
-				Arn:            aws.StringValue(svc.ServiceArn),
-				RunningCount:   int(aws.Int64Value(svc.RunningCount)),
-				PendingCount:   int(aws.Int64Value(svc.PendingCount)),
-				TaskDefinition: aws.StringValue(svc.TaskDefinition),
+				Name:           aws.ToString(svc.ServiceName),
+				Arn:            aws.ToString(svc.ServiceArn),
+				RunningCount:   int(svc.RunningCount),
+				PendingCount:   int(svc.PendingCount),
+				TaskDefinition: aws.ToString(svc.TaskDefinition),
 				Metrics:        metrics,
 			}
-			if s.Tasks, err = e.ListTasks(aws.StringValue(svc.ServiceName)); err != nil {
+			if s.Tasks, err = e.ListTasks(aws.ToString(svc.ServiceName)); err != nil {
 				return nil, err
 			}
 			res = append(res, s)
